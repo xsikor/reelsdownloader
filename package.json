@@ -34,6 +34,7 @@
     "instagram-scraper": "^1.0.6",
     "node-telegram-bot-api": "^0.66.0",
     "ora": "^8.2.0",
-    "scraper-instagram": "^1.0.17"
+    "scraper-instagram": "^1.0.17",
+    "ws": "^8.23.0"
   }
 }

@@ -1,16 +1,27 @@
 version: '3.8'
 
 services:
+  # Lightpanda Headless Browser (CDP server for direct Instagram extraction)
+  lightpanda:
+    image: lightpanda/browser:latest
+    container_name: instagram-reels-lightpanda
+    restart: unless-stopped
+    command: ["/bin/lightpanda", "serve", "--host", "0.0.0.0", "--port", "9222", "--advertise-host", "lightpanda", "--log-level", "warn"]
+
   # Telegram Bot Service
   bot:
     build: .
     container_name: instagram-reels-bot
     restart: unless-stopped
+    depends_on:
+      - lightpanda
     environment:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - ADMIN_USER_IDS=${ADMIN_USER_IDS:-}
       - DOWNLOAD_DIR=/app/temp
       - NODE_ENV=production
+      - LIGHTPANDA_WS_URL=${LIGHTPANDA_WS_URL:-ws://lightpanda:9222}
+      - LIGHTPANDA_ENABLED=${LIGHTPANDA_ENABLED:-true}
       - ENABLE_METRICS=true
       - ENABLE_RATE_LIMITING=${ENABLE_RATE_LIMITING:-true}
       - RATE_LIMIT_PRIVATE_PER_MINUTE=${RATE_LIMIT_PRIVATE_PER_MINUTE:-10}

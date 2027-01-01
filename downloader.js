@@ -1,16 +1,31 @@
 const { igdl, ttdl, fbdown, youtube, twitter } = require('btch-downloader');
 const { Downloader: TiktokDownloader } = require('@tobyg74/tiktok-api-dl');
 const axios = require('axios');
+const { decodeHtmlEntities, extractMetaContent, extractTagAttribute } = require('./textUtils');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { execFile } = require('child_process');
+const {
+  getLightpandaWsUrl,
+  isValidMediaUrl,
+  extractInstagramMediaWithLightpanda
+} = require('./lightpanda');
+const {
+  extractThreadsPost,
+  extractTwitterPost,
+  extractRedditPost
+} = require('./socialExtractors');
 
 // Helper function to validate Instagram URL
 function validateInstagramUrl(url) {
   try {
     const parsedUrl = new URL(url);
-    return parsedUrl.hostname === 'www.instagram.com' && 
-           (parsedUrl.pathname.includes('/reel/') || parsedUrl.pathname.includes('/p/'));
+    const hostname = parsedUrl.hostname.replace(/^www\./, '').replace(/^m\./, '');
+    return hostname === 'instagram.com' &&
+           (parsedUrl.pathname.includes('/reel/') ||
+            parsedUrl.pathname.includes('/reels/') ||
+            parsedUrl.pathname.includes('/p/'));
   } catch {
     return false;
   }
@@ -23,7 +38,7 @@ function sanitizeFilename(filename) {
 
 // Helper function to extract post ID from URL
 function extractPostId(url) {
-  const match = url.match(/\/(reel|p)\/([a-zA-Z0-9_-]+)/);
+  const match = url.match(/\/(reels?|p)\/([a-zA-Z0-9_-]+)/);
   return match ? match[2] : null;
 }
 
@@ -185,6 +200,47 @@ function extractTwitterId(url) {
   }
 }
 
+// Helper function to validate Threads URL
+function validateThreadsUrl(url) {
+  try {
+    const parsedUrl = new URL(url);
+    const hostname = parsedUrl.hostname.replace(/^www\./, '');
+    return ['threads.com', 'threads.net'].includes(hostname) &&
+           (parsedUrl.pathname.includes('/post/') || parsedUrl.pathname.startsWith('/share/'));
+  } catch {
+    return false;
+  }
+}
+
+// Helper function to extract Threads ID
+function extractThreadsId(url) {
+  const match = url.match(/\/(?:post|share)\/([a-zA-Z0-9_-]+)/);
+  return match ? match[1] : null;
+}
+
+// Helper function to validate Reddit URL
+function validateRedditUrl(url) {
+  try {
+    const parsedUrl = new URL(url);
+    const hostname = parsedUrl.hostname.replace(/^www\./, '').replace(/^old\./, '').replace(/^m\./, '');
+    if (hostname === 'redd.it') {
+      return parsedUrl.pathname.length > 1;
+    }
+    if (hostname === 'reddit.com') {
+      return parsedUrl.pathname.includes('/comments/') || /\/r\/[^/]+\/s\/[a-zA-Z0-9]+/.test(parsedUrl.pathname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// Helper function to extract Reddit ID
+function extractRedditId(url) {
+  const match = url.match(/\/comments\/([a-z0-9]+)/i) || url.match(/\/s\/([a-zA-Z0-9]+)/) || url.match(/redd\.it\/([a-z0-9]+)/i);
+  return match ? match[1] : null;
+}
+
 // Function to download video without spinner (for bot usage)
 async function downloadVideoQuiet(videoUrl, outputPath, onProgress) {
   try {
@@ -192,6 +248,10 @@ async function downloadVideoQuiet(videoUrl, outputPath, onProgress) {
       method: 'GET',
       url: videoUrl,
       responseType: 'stream',
+      timeout: 60000,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+      },
       onDownloadProgress: (progressEvent) => {
         if (onProgress && progressEvent.total) {
           const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
@@ -206,10 +266,102 @@ async function downloadVideoQuiet(videoUrl, outputPath, onProgress) {
     return new Promise((resolve, reject) => {
       writer.on('finish', resolve);
       writer.on('error', reject);
+      response.data.on('error', reject);
     });
   } catch (error) {
     throw new Error(`Failed to download video: ${error.message}`);
   }
+}
+
+// Lightweight CPU-friendly ffmpeg muxer for static image + audio reels/posts
+function runFfmpeg(args, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    execFile('ffmpeg', args, { timeout: timeoutMs }, (error, stdout, stderr) => {
+      if (error) {
+        const errMsg = stderr ? stderr.split('\n').slice(-4).join(' ').trim() : error.message;
+        return reject(new Error(`ffmpeg failed: ${errMsg}`));
+      }
+      resolve();
+    });
+  });
+}
+
+async function muxImageAndAudioWithFfmpeg(imagePath, audioPath, outputPath) {
+  const baseArgs = [
+    '-y',
+    '-loop', '1',
+    '-framerate', '1',
+    '-i', imagePath,
+    '-i', audioPath,
+    '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+    '-c:v', 'libx264',
+    '-tune', 'stillimage',
+    '-preset', 'ultrafast',
+    '-crf', '28',
+    '-pix_fmt', 'yuv420p',
+    '-r', '1',
+    '-t', '180',
+    '-shortest',
+    '-movflags', '+faststart'
+  ];
+
+  try {
+    // First try zero-CPU audio stream copy (works for m4a/aac)
+    await runFfmpeg([...baseArgs, '-c:a', 'copy', outputPath]);
+  } catch (_) {
+    // Fallback to fast AAC re-encode if source audio isn't MP4-compatible
+    await runFfmpeg([...baseArgs, '-c:a', 'aac', '-b:a', '128k', outputPath]);
+  }
+}
+
+// Helper to extract valid video URL from btch-downloader igdl response
+function extractFromBtchIgdl(result) {
+  if (result && result.status === false) {
+    throw new Error(result.message || 'Instagram downloader service returned an error');
+  }
+
+  const getCandidateFromItems = (items = []) => {
+    if (!Array.isArray(items) || items.length === 0) {
+      return null;
+    }
+
+    const validItems = items.filter(item => item && isValidMediaUrl(item.url));
+    if (validItems.length === 0) {
+      return null;
+    }
+
+    return validItems.find(item => item.url.includes('.mp4') || item.type === 'video')
+      || validItems[0]
+      || null;
+  };
+
+  let candidate = null;
+  if (Array.isArray(result) && result.length > 0) {
+    candidate = getCandidateFromItems(result);
+  } else if (Array.isArray(result?.result) && result.result.length > 0) {
+    candidate = getCandidateFromItems(result.result);
+  } else if (Array.isArray(result?.data) && result.data.length > 0) {
+    candidate = getCandidateFromItems(result.data);
+  }
+
+  if (!candidate?.url) {
+    throw new Error('Could not find valid video URL in btch-downloader response');
+  }
+
+  const isImageUrl = /\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(candidate.url) && !candidate.url.includes('.mp4');
+  if (isImageUrl) {
+    return {
+      mediaType: 'image',
+      imageUrls: [candidate.url],
+      thumbnailUrl: candidate.thumbnail || candidate.url
+    };
+  }
+
+  return {
+    mediaType: 'video',
+    videoUrl: candidate.url,
+    thumbnailUrl: candidate.thumbnail || null
+  };
 }
 
 // Main download function without CLI-specific features
@@ -224,60 +376,40 @@ async function downloadInstagramReel(url, outputDir = './downloads', options = {
   }
 
   try {
-    // Use btch-downloader to fetch Instagram data
-    const fetchStartTime = Date.now();
-    const result = await igdl(url);
-    timings.fetchMs = Date.now() - fetchStartTime;
+    let media = null;
+    let lightpandaError = null;
 
-    if (result && result.status === false) {
-      throw new Error(result.message || 'Instagram downloader service returned an error');
-    }
-
-    // Extract video URL
-    let videoUrl = null;
-    let thumbnailUrl = null;
-
-    const getCandidateFromItems = (items = []) => {
-      if (!Array.isArray(items) || items.length === 0) {
-        return null;
-      }
-
-      return items.find(item => item && item.url && (item.url.includes('.mp4') || item.type === 'video'))
-        || items.find(item => item && item.url)
-        || null;
-    };
-
-    if (Array.isArray(result) && result.length > 0) {
-      // Older btch-downloader versions return an array directly
-      const candidate = getCandidateFromItems(result);
-      if (candidate?.url) {
-        videoUrl = candidate.url;
-      }
-      if (candidate?.thumbnail) {
-        thumbnailUrl = candidate.thumbnail;
-      }
-    } else if (Array.isArray(result?.result) && result.result.length > 0) {
-      // Newer btch-downloader versions wrap results in a "result" array
-      const candidate = getCandidateFromItems(result.result);
-      if (candidate?.url) {
-        videoUrl = candidate.url;
-      }
-      if (candidate?.thumbnail) {
-        thumbnailUrl = candidate.thumbnail;
-      }
-    } else if (Array.isArray(result?.data) && result.data.length > 0) {
-      // Alternative response format
-      const candidate = getCandidateFromItems(result.data);
-      if (candidate?.url) {
-        videoUrl = candidate.url;
-      }
-      if (candidate?.thumbnail) {
-        thumbnailUrl = candidate.thumbnail;
+    // 1. Primary: Lightpanda headless browser (direct Instagram extraction)
+    if (getLightpandaWsUrl()) {
+      const lpStart = Date.now();
+      try {
+        media = await extractInstagramMediaWithLightpanda(url);
+        timings.fetchMs = Date.now() - lpStart;
+        timings.source = 'lightpanda';
+      } catch (err) {
+        lightpandaError = err;
+        if (!quiet) {
+          console.log(`Lightpanda extraction failed (${err.message}), falling back to btch-downloader...`);
+        } else {
+          console.warn(`⚠️ Lightpanda failed for ${url}: ${err.message}. Falling back to btch-downloader.`);
+        }
       }
     }
 
-    if (!videoUrl) {
-      throw new Error('Could not find video URL in the response');
+    // 2. Fallback: btch-downloader
+    if (!media) {
+      const fetchStartTime = Date.now();
+      try {
+        const result = await igdl(url);
+        timings.fetchMs = Date.now() - fetchStartTime;
+        media = extractFromBtchIgdl(result);
+        timings.source = 'btch-downloader';
+      } catch (btchError) {
+        if (lightpandaError) {
+          throw new Error(`Lightpanda: ${lightpandaError.message}; Fallback: ${btchError.message}`);
+        }
+        throw btchError;
+      }
     }
     
     // Create filename based on post ID or timestamp
@@ -291,18 +423,53 @@ async function downloadInstagramReel(url, outputDir = './downloads', options = {
       fs.mkdirSync(outputDir, { recursive: true });
     }
     
-    // Download the video
-    const outputPath = path.join(outputDir, `${sanitizeFilename(filename)}.mp4`);
+    const safeBase = sanitizeFilename(filename);
+    const outputPath = path.join(outputDir, `${safeBase}.mp4`);
     const downloadStartTime = Date.now();
-    await downloadVideoQuiet(videoUrl, outputPath, onProgress);
+
+    if (media.mediaType === 'image' && Array.isArray(media.imageUrls) && media.imageUrls.length > 0) {
+      const imagePaths = await downloadImagesList(media.imageUrls, 'instagram_image', postId, outputDir, onProgress);
+      timings.downloadMs = Date.now() - downloadStartTime;
+      timings.totalMs = Date.now() - startTime;
+      return {
+        hasMedia: true,
+        mediaType: 'image',
+        paths: imagePaths,
+        imageUrls: media.imageUrls,
+        thumbnailUrl: media.thumbnailUrl || media.imageUrls[0],
+        source: timings.source,
+        platform: 'instagram',
+        timings
+      };
+    }
+
+    if (media.mediaType === 'image_audio') {
+      // Download image + audio and mux into a lightweight 1fps MP4 with ffmpeg
+      const tmpImgPath = path.join(outputDir, `${safeBase}_img_${Date.now()}.jpg`);
+      const tmpAudioPath = path.join(outputDir, `${safeBase}_aud_${Date.now()}.m4a`);
+      try {
+        await Promise.all([
+          downloadVideoQuiet(media.imageUrl, tmpImgPath, null),
+          downloadVideoQuiet(media.audioUrl, tmpAudioPath, onProgress)
+        ]);
+        await muxImageAndAudioWithFfmpeg(tmpImgPath, tmpAudioPath, outputPath);
+      } finally {
+        if (fs.existsSync(tmpImgPath)) fs.unlinkSync(tmpImgPath);
+        if (fs.existsSync(tmpAudioPath)) fs.unlinkSync(tmpAudioPath);
+      }
+    } else {
+      await downloadVideoQuiet(media.videoUrl, outputPath, onProgress);
+    }
+
     timings.downloadMs = Date.now() - downloadStartTime;
     timings.totalMs = Date.now() - startTime;
     
     return {
       path: outputPath,
-      filename: `${sanitizeFilename(filename)}.mp4`,
-      thumbnailUrl,
-      videoUrl,
+      filename: `${safeBase}.mp4`,
+      thumbnailUrl: media.thumbnailUrl || null,
+      videoUrl: media.videoUrl || media.audioUrl,
+      source: timings.source,
       timings
     };
   } catch (error) {
@@ -575,6 +742,34 @@ async function downloadImageQuiet(imageUrl, outputPath, onProgress) {
   }
 }
 
+// Zero-CPU ffmpeg stream copy muxer (for separate video + audio like Reddit v.redd.it)
+async function muxVideoAndAudioCopyWithFfmpeg(videoPath, audioPath, outputPath) {
+  await runFfmpeg([
+    '-y',
+    '-i', videoPath,
+    '-i', audioPath,
+    '-c:v', 'copy',
+    '-c:a', 'copy',
+    '-shortest',
+    '-movflags', '+faststart',
+    outputPath
+  ]);
+}
+
+// Helper to download a list of image URLs in parallel
+async function downloadImagesList(imageUrls, prefix, id, outputDir, onProgress) {
+  if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
+  return Promise.all(
+    imageUrls.map(async (imageUrl, i) => {
+      const ext = imageUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
+      const fname = id ? `${prefix}_${id}_${i + 1}` : `${prefix}_${Date.now()}_${i + 1}`;
+      const outPath = path.join(outputDir, `${sanitizeFilename(fname)}.${ext}`);
+      await downloadImageQuiet(imageUrl, outPath, i === 0 ? onProgress : null);
+      return outPath;
+    })
+  );
+}
+
 // Twitter/X download function
 async function downloadTwitterVideo(url, outputDir = './downloads', options = {}) {
   const { quiet = false, onProgress = null } = options;
@@ -586,13 +781,81 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
   }
 
   try {
+    // ---------- Primary: fxtwitter API (supports text, thread chain, quotes, photos, videos) ----------
+    try {
+      const fxStart = Date.now();
+      const post = await extractTwitterPost(url);
+      timings.fetchMs = Date.now() - fxStart;
+      timings.source = 'fxtwitter';
+
+      const statusId = extractTwitterId(url);
+
+      if (post.mediaType === 'video' && post.videoUrl) {
+        if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
+        const fname = statusId ? `twitter_video_${statusId}` : `twitter_video_${Date.now()}`;
+        const outPath = path.join(outputDir, `${sanitizeFilename(fname)}.mp4`);
+        const dlStart = Date.now();
+        await downloadVideoQuiet(post.videoUrl, outPath, onProgress);
+        timings.downloadMs = Date.now() - dlStart;
+        timings.totalMs = Date.now() - startTime;
+        return {
+          hasMedia: true,
+          mediaType: 'video',
+          path: outPath,
+          filename: `${sanitizeFilename(fname)}.mp4`,
+          videoUrl: post.videoUrl,
+          author: post.author,
+          tweetText: post.text,
+          threadChain: post.threadChain,
+          quote: post.quote,
+          platform: 'twitter',
+          timings
+        };
+      }
+
+      if (post.mediaType === 'image' && post.imageUrls.length > 0) {
+        const dlStart = Date.now();
+        const imagePaths = await downloadImagesList(post.imageUrls, 'twitter_image', statusId, outputDir, onProgress);
+        timings.downloadMs = Date.now() - dlStart;
+        timings.totalMs = Date.now() - startTime;
+        return {
+          hasMedia: true,
+          mediaType: 'image',
+          paths: imagePaths,
+          imageUrls: post.imageUrls,
+          author: post.author,
+          tweetText: post.text,
+          threadChain: post.threadChain,
+          quote: post.quote,
+          platform: 'twitter',
+          timings
+        };
+      }
+
+      timings.totalMs = Date.now() - startTime;
+      return {
+        hasMedia: false,
+        mediaType: 'text',
+        author: post.author,
+        tweetText: post.text,
+        threadChain: post.threadChain,
+        quote: post.quote,
+        platform: 'twitter',
+        timings
+      };
+    } catch (fxError) {
+      if (!quiet) {
+        console.log(`fxtwitter failed (${fxError.message}), falling back to btch-downloader...`);
+      }
+    }
+
     const fetchStart = Date.now();
     const result = await twitter(url);
     timings.fetchMs = Date.now() - fetchStart;
 
     // ---------- Primary btch-downloader handling ----------
     if (result && result.status !== false) {
-      const tweetText = result.title || '';
+      const tweetText = decodeHtmlEntities(result.title);
 
       // ---- Images ----
       let imageUrls = [];
@@ -747,7 +1010,7 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
     try {
       const { twitter: scrTwitter } = require('@bochilteam/scraper-twitter');
       const scr = await scrTwitter(url);
-      const tweetText = scr.title || '';
+      const tweetText = decodeHtmlEntities(scr.title);
       if (scr.media && Array.isArray(scr.media) && scr.media.length) {
         const first = scr.media[0];
         const isVideo = first.toLowerCase().endsWith('.mp4');
@@ -765,7 +1028,7 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
         return {
           hasMedia: true,
           mediaType: isVideo ? 'video' : 'image',
-          path: outPath,
+          ...(isVideo ? { path: outPath } : { paths: [outPath] }),
           filename: path.basename(outPath),
           videoUrl: isVideo ? first : undefined,
           tweetText,
@@ -781,9 +1044,9 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
         const o = await (await fetch(`https://publish.twitter.com/oembed?url=${encodeURIComponent(url)}&omit_script=1`)).json();
         // Attempt to extract image URL from the returned HTML (image‑only tweets)
         if (o.html) {
-          const imgMatch = o.html.match(/<img[^>]+src=['"]([^'"]+)['"]/i);
-          if (imgMatch && imgMatch[1]) {
-            const imageUrl = imgMatch[1];
+          const imageUrl = extractTagAttribute(o.html, 'img', 'src', ({ src }) => isValidMediaUrl(src));
+          const plain = decodeHtmlEntities(o.html.replace(/<[^>]*>/g, '')).trim();
+          if (imageUrl) {
             const statusId = extractTwitterId(url);
             const filename = statusId ? `twitter_image_${statusId}` : `twitter_image_${Date.now()}`;
             if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
@@ -797,13 +1060,12 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
               mediaType: 'image',
               paths: [outPath],
               imageUrls: [imageUrl],
-              tweetText: '',
+              tweetText: plain,
               platform: 'twitter',
               timings,
             };
           }
           // Fallback to plain text if no image found
-          const plain = o.html.replace(/<[^>]*>/g, '').trim();
           if (plain) {
             return { hasMedia: false, tweetText: plain, platform: 'twitter', timings };
           }
@@ -813,22 +1075,9 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
       // ----- Additional fallback: scrape the tweet page for description and image -----
       try {
         const pageHtml = await (await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })).text();
-        // Extract full tweet text from og:description
-        let description = '';
-        const descMatch = pageHtml.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i);
-        if (descMatch && descMatch[1]) {
-          description = descMatch[1]
-            .replace(/&amp;/g, '&')
-            .replace(/&#39;/g, "'")
-            .replace(/&quot;/g, '"')
-            .replace(/&lt;/g, '<')
-            .replace(/&gt;/g, '>');
-        }
-
-        // Extract image URL from og:image (covers single‑image tweets)
-        const imgMatch = pageHtml.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
-        if (imgMatch && imgMatch[1]) {
-          const imageUrl = imgMatch[1];
+        const description = extractMetaContent(pageHtml, 'og:description');
+        const imageUrl = extractMetaContent(pageHtml, 'og:image');
+        if (isValidMediaUrl(imageUrl)) {
           const statusId = extractTwitterId(url);
           const filename = statusId ? `twitter_image_${statusId}` : `twitter_image_${Date.now()}`;
           if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
@@ -855,11 +1104,197 @@ async function downloadTwitterVideo(url, outputDir = './downloads', options = {}
       } catch (_) {}
 
       // If all fallbacks fail, return text from btch-downloader (if available)
-      const tweetText = result?.title || '';
+      const tweetText = decodeHtmlEntities(result?.title);
       return { hasMedia: false, tweetText, platform: 'twitter', timings };
     }
   } catch (error) {
     throw new Error(`Failed to process Twitter/X post: ${error.message}`);
+  }
+}
+
+// Threads download function (via Lightpanda CDP)
+async function downloadThreadsPost(url, outputDir = './downloads', options = {}) {
+  const { onProgress = null } = options;
+  const startTime = Date.now();
+  const timings = { platform: 'threads' };
+
+  if (!validateThreadsUrl(url)) {
+    throw new Error('Invalid Threads URL. Please provide a valid Threads post or share URL.');
+  }
+
+  try {
+    const fetchStart = Date.now();
+    const post = await extractThreadsPost(url);
+    timings.fetchMs = Date.now() - fetchStart;
+    timings.source = 'lightpanda';
+
+    const postId = extractThreadsId(post.url || url);
+
+    if (post.mediaType === 'video' && post.videoUrl) {
+      if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
+      const fname = postId ? `threads_video_${postId}` : `threads_video_${Date.now()}`;
+      const outPath = path.join(outputDir, `${sanitizeFilename(fname)}.mp4`);
+      const dlStart = Date.now();
+      await downloadVideoQuiet(post.videoUrl, outPath, onProgress);
+      timings.downloadMs = Date.now() - dlStart;
+      timings.totalMs = Date.now() - startTime;
+      return {
+        hasMedia: true,
+        mediaType: 'video',
+        path: outPath,
+        filename: `${sanitizeFilename(fname)}.mp4`,
+        videoUrl: post.videoUrl,
+        author: post.author,
+        text: post.text,
+        threadChain: post.threadChain,
+        replies: post.replies,
+        platform: 'threads',
+        timings
+      };
+    }
+
+    if (post.mediaType === 'image' && post.imageUrls.length > 0) {
+      const dlStart = Date.now();
+      const imagePaths = await downloadImagesList(post.imageUrls, 'threads_image', postId, outputDir, onProgress);
+      timings.downloadMs = Date.now() - dlStart;
+      timings.totalMs = Date.now() - startTime;
+      return {
+        hasMedia: true,
+        mediaType: 'image',
+        paths: imagePaths,
+        imageUrls: post.imageUrls,
+        author: post.author,
+        text: post.text,
+        threadChain: post.threadChain,
+        replies: post.replies,
+        platform: 'threads',
+        timings
+      };
+    }
+
+    timings.totalMs = Date.now() - startTime;
+    return {
+      hasMedia: false,
+      mediaType: 'text',
+      author: post.author,
+      text: post.text,
+      threadChain: post.threadChain,
+      replies: post.replies,
+      platform: 'threads',
+      timings
+    };
+  } catch (error) {
+    throw new Error(`Failed to process Threads post: ${error.message}`);
+  }
+}
+
+// Reddit download function (via Arctic Shift + vxreddit fallback)
+async function downloadRedditPost(url, outputDir = './downloads', options = {}) {
+  const { onProgress = null } = options;
+  const startTime = Date.now();
+  const timings = { platform: 'reddit' };
+
+  if (!validateRedditUrl(url)) {
+    throw new Error('Invalid Reddit URL. Please provide a valid Reddit post URL.');
+  }
+
+  try {
+    const fetchStart = Date.now();
+    const post = await extractRedditPost(url);
+    timings.fetchMs = Date.now() - fetchStart;
+    timings.source = 'reddit-api';
+
+    const postId = extractRedditId(url);
+
+    if (post.mediaType === 'video' && post.videoUrl) {
+      if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
+      const fname = postId ? `reddit_video_${postId}` : `reddit_video_${Date.now()}`;
+      const safeBase = sanitizeFilename(fname);
+      const outPath = path.join(outputDir, `${safeBase}.mp4`);
+      const dlStart = Date.now();
+
+      if (Array.isArray(post.audioCandidates) && post.audioCandidates.length > 0) {
+        const tmpVid = path.join(outputDir, `${safeBase}_v_${Date.now()}.mp4`);
+        const tmpAud = path.join(outputDir, `${safeBase}_a_${Date.now()}.mp4`);
+        try {
+          await downloadVideoQuiet(post.videoUrl, tmpVid, onProgress);
+          let hasAudio = false;
+          for (const audUrl of post.audioCandidates) {
+            try {
+              await downloadVideoQuiet(audUrl, tmpAud, null);
+              if (fs.existsSync(tmpAud) && fs.statSync(tmpAud).size > 1000) {
+                hasAudio = true;
+                break;
+              }
+            } catch {
+              // try next audio candidate
+            }
+          }
+          if (hasAudio) {
+            await muxVideoAndAudioCopyWithFfmpeg(tmpVid, tmpAud, outPath);
+          } else {
+            fs.renameSync(tmpVid, outPath);
+          }
+        } finally {
+          if (fs.existsSync(tmpVid)) fs.unlinkSync(tmpVid);
+          if (fs.existsSync(tmpAud)) fs.unlinkSync(tmpAud);
+        }
+      } else {
+        await downloadVideoQuiet(post.videoUrl, outPath, onProgress);
+      }
+
+      timings.downloadMs = Date.now() - dlStart;
+      timings.totalMs = Date.now() - startTime;
+      return {
+        hasMedia: true,
+        mediaType: 'video',
+        path: outPath,
+        filename: `${safeBase}.mp4`,
+        videoUrl: post.videoUrl,
+        subreddit: post.subreddit,
+        author: post.author,
+        title: post.title,
+        text: post.text,
+        comments: post.comments,
+        platform: 'reddit',
+        timings
+      };
+    }
+
+    if (post.mediaType === 'image' && post.imageUrls.length > 0) {
+      const dlStart = Date.now();
+      const imagePaths = await downloadImagesList(post.imageUrls, 'reddit_image', postId, outputDir, onProgress);
+      timings.downloadMs = Date.now() - dlStart;
+      timings.totalMs = Date.now() - startTime;
+      return {
+        hasMedia: true,
+        mediaType: 'image',
+        paths: imagePaths,
+        imageUrls: post.imageUrls,
+        subreddit: post.subreddit,
+        author: post.author,
+        title: post.title,
+        text: post.text,
+        comments: post.comments,
+        platform: 'reddit',
+        timings
+      };
+    }
+
+    timings.totalMs = Date.now() - startTime;
+    return {
+      hasMedia: false,
+      mediaType: 'text',
+      subreddit: post.subreddit,
+      author: post.author,
+      title: post.title,
+      text: post.text,
+      comments: post.comments,
+      platform: 'reddit',
+      timings
+    };
+  } catch (error) {
+    throw new Error(`Failed to process Reddit post: ${error.message}`);
   }
 }
 
@@ -879,8 +1314,12 @@ async function downloadVideo(url, outputDir = './downloads', options = {}) {
       result = await downloadYouTubeShort(url, outputDir, options);
     } else if (validateTwitterUrl(url)) {
       result = await downloadTwitterVideo(url, outputDir, options);
+    } else if (validateThreadsUrl(url)) {
+      result = await downloadThreadsPost(url, outputDir, options);
+    } else if (validateRedditUrl(url)) {
+      result = await downloadRedditPost(url, outputDir, options);
     } else {
-      throw new Error('Invalid URL. Please provide a valid Instagram, TikTok, Facebook, YouTube or Twitter/X URL.');
+      throw new Error('Invalid URL. Please provide a valid Instagram, TikTok, Facebook, YouTube, Twitter/X, Threads or Reddit URL.');
     }
     
     // Add timing information to result
@@ -921,5 +1360,11 @@ module.exports = {
   downloadTwitterVideo,
   validateTwitterUrl,
   extractTwitterId,
+  downloadThreadsPost,
+  validateThreadsUrl,
+  extractThreadsId,
+  downloadRedditPost,
+  validateRedditUrl,
+  extractRedditId,
   downloadVideo
 };

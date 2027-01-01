@@ -3,6 +3,7 @@ FROM node:20-alpine
 
 # Install dependencies for better compatibility
 RUN apk add --no-cache \
+    ffmpeg \
     python3 \
     make \
     g++ \

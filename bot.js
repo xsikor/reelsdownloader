@@ -4,7 +4,20 @@ require('dotenv').config();
 const TelegramBot = require('node-telegram-bot-api');
 const fs = require('fs');
 const path = require('path');
-const { downloadVideo, validateInstagramUrl, validateTikTokUrl, validateFacebookUrl, validateYouTubeUrl, validateTwitterUrl } = require('./downloader');
+const {
+  formatRichPost, formatRedditMediaComment, formatTopChats, sendWithHtmlFallback,
+  truncateGraphemeSafe
+} = require('./textUtils');
+const {
+  downloadVideo,
+  validateInstagramUrl,
+  validateTikTokUrl,
+  validateFacebookUrl,
+  validateYouTubeUrl,
+  validateTwitterUrl,
+  validateThreadsUrl,
+  validateRedditUrl
+} = require('./downloader');
 const { getMetrics } = require('./metrics');
 const { RateLimiter } = require('./rateLimiter');
 
@@ -85,31 +98,6 @@ function getChatName(chat) {
   }
 }
 
-// Helper function to trim text for Telegram caption limits
-// Telegram has a 1024 character limit for photo/video captions
-function trimTextForCaption(text, maxLength = 1024) {
-  if (!text || text.length <= maxLength) {
-    return text;
-  }
-
-  // Reserve space for ellipsis and "Read more" indicator
-  const trimmedLength = maxLength - 20; // Reserve 20 chars for "...\n\n[Trimmed]"
-  const trimmed = text.substring(0, trimmedLength);
-
-  // Try to cut at last complete sentence or paragraph
-  const lastPeriod = trimmed.lastIndexOf('.');
-  const lastNewline = trimmed.lastIndexOf('\n');
-  const cutPoint = Math.max(lastPeriod, lastNewline);
-
-  if (cutPoint > trimmedLength * 0.8) {
-    // If we found a good break point in the last 20%, use it
-    return trimmed.substring(0, cutPoint + 1) + '\n\n[Trimmed]';
-  }
-
-  // Otherwise just cut at the max length
-  return trimmed + '...\n\n[Trimmed]';
-}
-
 // Temp directory for downloads
 const TEMP_DIR = process.env.DOWNLOAD_DIR || path.join(__dirname, 'temp');
 if (!fs.existsSync(TEMP_DIR)) {
@@ -123,21 +111,49 @@ console.log('🤖 Instagram, TikTok, Facebook & YouTube Video Bot started succes
 console.log(`📁 Using temp directory: ${TEMP_DIR}`);
 console.log('ℹ️  Note: For group chat support, disable privacy mode via @BotFather');
 
+function sendRichMessage(chatId, formatted, options) {
+  return sendWithHtmlFallback((text, parse_mode) => bot.sendMessage(chatId, text, {
+    ...options,
+    parse_mode
+  }), formatted, 4096);
+}
+
+// Send media-attached Reddit comments as a follow-up message.
+async function sendRedditMediaComments(chatId, result, replyToMessageId) {
+  if (result?.platform !== 'reddit' || !Array.isArray(result.comments)) return;
+  const comment = result.comments.find((item) => item.mediaUrl);
+  if (!comment) return;
+  const method = comment.mediaType === 'animation' ? 'sendAnimation' : 'sendPhoto';
+  try {
+    await sendWithHtmlFallback((caption, parse_mode) => bot[method](chatId, comment.mediaUrl, {
+      caption,
+      parse_mode,
+      reply_to_message_id: replyToMessageId
+    }), formatRedditMediaComment(comment), 1024);
+  } catch {
+    console.warn('Failed to send Reddit comment media.');
+  }
+}
+
 // Helper function to extract video URLs from text
 function extractVideoUrls(text, isGroupChat = false) {
-  const instagramRegex = /https?:\/\/(www\.)?instagram\.com\/(reel|p)\/[a-zA-Z0-9_-]+\/?[^\s]*/g;
+  const instagramRegex = /https?:\/\/(www\.|m\.)?instagram\.com\/(reels?|p)\/[a-zA-Z0-9_-]+\/?[^\s]*/g;
   const tiktokRegex = /https?:\/\/(?:www\.|vm\.|vt\.)?tiktok\.com\/(@[a-zA-Z0-9._-]+\/video\/\d+|[a-zA-Z0-9]+)\/?[^\s]*/g;
   const facebookRegex = /https?:\/\/(www\.|m\.)?facebook\.com\/[^\s]*|https?:\/\/fb\.watch\/[^\s]*/g;
   const youtubeRegex = /https?:\/\/(www\.|m\.)?youtube\.com\/(shorts\/[^\s?#&]+|watch\?[^\s]+)|https?:\/\/youtu\.be\/[^\s?#&]+/g;
   const twitterRegex = /https?:\/\/(www\.)?(twitter\.com|x\.com)\/[a-zA-Z0-9_]+\/status\/\d+[^\s]*/g;
+  const threadsRegex = /https?:\/\/(www\.)?threads\.(com|net)\/(?:@[a-zA-Z0-9._]+\/post\/[a-zA-Z0-9_-]+|share\/[a-zA-Z0-9_-]+)\/?[^\s]*/g;
+  const redditRegex = /https?:\/\/(?:(?:www\.|old\.|m\.)?reddit\.com\/(?:r\/[a-zA-Z0-9_]+\/(?:comments\/[a-zA-Z0-9]+|s\/[a-zA-Z0-9]+)|comments\/[a-zA-Z0-9]+)|redd\.it\/[a-zA-Z0-9]+)[^\s]*/g;
 
   const instagramUrls = text.match(instagramRegex) || [];
   const tiktokUrls = text.match(tiktokRegex) || [];
   const facebookUrls = text.match(facebookRegex) || [];
   const youtubeUrls = isGroupChat ? [] : (text.match(youtubeRegex) || []); // Skip YouTube URLs in group chats
   const twitterUrls = text.match(twitterRegex) || [];
+  const threadsUrls = text.match(threadsRegex) || [];
+  const redditUrls = text.match(redditRegex) || [];
 
-  return [...instagramUrls, ...tiktokUrls, ...facebookUrls, ...youtubeUrls, ...twitterUrls];
+  return [...instagramUrls, ...tiktokUrls, ...facebookUrls, ...youtubeUrls, ...twitterUrls, ...threadsUrls, ...redditUrls];
 }
 
 // Helper function to detect platform from URL
@@ -147,6 +163,8 @@ function detectPlatform(url) {
   if (validateFacebookUrl(url)) return 'facebook';
   if (validateYouTubeUrl(url)) return 'youtube';
   if (validateTwitterUrl(url)) return 'twitter';
+  if (validateThreadsUrl(url)) return 'threads';
+  if (validateRedditUrl(url)) return 'reddit';
   return 'unknown';
 }
 
@@ -434,7 +452,7 @@ bot.onText(/\/health/, (msg) => {
 });
 
 // /top10 command - Show top 10 most active chats
-bot.onText(/\/top10/, (msg) => {
+bot.onText(/\/top10/, async (msg) => {
   const chatId = msg.chat.id;
   const isGroupChat = ['group', 'supergroup'].includes(msg.chat.type);
   
@@ -460,27 +478,9 @@ bot.onText(/\/top10/, (msg) => {
     return;
   }
   
-  let message = '🏆 *Top 10 Most Active Chats*\n\n';
-  
-  topChats.forEach((chat, index) => {
-    const rank = index + 1;
-    const rankEmoji = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `${rank}.`;
-    const chatTypeEmoji = chat.chatType === 'private' ? '👤' : '👥';
-    
-    // Format chat name (truncate if too long)
-    const displayName = chat.chatName.length > 25 
-      ? chat.chatName.substring(0, 22) + '...' 
-      : chat.chatName;
-    
-    message += `${rankEmoji} ${chatTypeEmoji} *${displayName}*\n`;
-    message += `   📊 ${chat.totalRequests} requests (${chat.successRate}% success)\n`;
-    message += `   🆔 \`${chat.chatId}\`\n\n`;
-  });
-  
-  bot.sendMessage(chatId, message, { 
-    parse_mode: 'Markdown',
+  await sendRichMessage(chatId, formatTopChats(topChats), {
     reply_to_message_id: isGroupChat ? msg.message_id : undefined
-  });
+  }).catch(() => console.warn('Failed to send top chats.'));
 });
 
 // /migrate_chat_names command - Update missing chat names for existing data (admin only)
@@ -609,8 +609,8 @@ bot.on('message', async (msg) => {
       }
 
       // Validate URL
-      if (!validateInstagramUrl(url) && !validateTikTokUrl(url) && !validateFacebookUrl(url) && !validateYouTubeUrl(url) && !validateTwitterUrl(url)) {
-        const errorMsg = await bot.sendMessage(chatId, `❌ Invalid URL: ${url}\nPlease provide a valid Instagram, TikTok, Facebook, Twitter/X${!isGroupChat ? ' or YouTube' : ''} URL.`, {
+      if (!validateInstagramUrl(url) && !validateTikTokUrl(url) && !validateFacebookUrl(url) && !validateYouTubeUrl(url) && !validateTwitterUrl(url) && !validateThreadsUrl(url) && !validateRedditUrl(url)) {
+        const errorMsg = await bot.sendMessage(chatId, `❌ Invalid URL: ${url}\nPlease provide a valid Instagram, TikTok, Facebook, Twitter/X, Threads, Reddit${!isGroupChat ? ' or YouTube' : ''} URL.`, {
           reply_to_message_id: isGroupChat ? msg.message_id : undefined
         });
 
@@ -639,17 +639,20 @@ bot.on('message', async (msg) => {
         tiktok: 'TikTok',
         facebook: 'Facebook',
         youtube: 'YouTube',
-        twitter: 'Twitter/X'
+        twitter: 'Twitter/X',
+        threads: 'Threads',
+        reddit: 'Reddit'
       };
       const platformName = platformLabels[platform] || 'Video';
       
       // Send initial status message
-      const statusMsg = await bot.sendMessage(chatId, `🔍 Fetching ${platformName} video data from:\n${url}`, {
+      const statusMsg = await bot.sendMessage(chatId, `🔍 Fetching ${platformName} content from:\n${url}`, {
         reply_to_message_id: isGroupChat ? msg.message_id : undefined
       });
       
+      let downloadedPaths = [];
       try {
-        // Download the video
+        // Download the content
         const result = await downloadVideo(url, TEMP_DIR, {
           quiet: true,
           onProgress: async (percent) => {
@@ -657,7 +660,7 @@ bot.on('message', async (msg) => {
             if (percent % 20 === 0) {
               try {
                 await bot.editMessageText(
-                  `📥 Downloading video... ${percent}%\n${url}`,
+                  `📥 Downloading... ${percent}%\n${url}`,
                   {
                     chat_id: chatId,
                     message_id: statusMsg.message_id
@@ -670,82 +673,71 @@ bot.on('message', async (msg) => {
           }
         });
 
-        // Handle Twitter special case - might not have media
-        if (platform === 'twitter' && !result.hasMedia) {
-          // Delete status message
-          await bot.deleteMessage(chatId, statusMsg.message_id);
+        downloadedPaths = result.paths || (result.path ? [result.path] : []);
+        const isRichSocial = ['twitter', 'threads', 'reddit'].includes(platform);
+        const post = isRichSocial ? formatRichPost(platform, result, 4096) : undefined;
+        const captionPost = platform === 'youtube'
+          ? formatRichPost(platform, result, 1024)
+          : post?.plainLength <= 1024 ? post : undefined;
+        const replyOptions = { reply_to_message_id: isGroupChat ? msg.message_id : undefined };
+        const sendPostText = () => sendRichMessage(chatId, post, {
+          ...replyOptions, disable_web_page_preview: true
+        });
 
-          // Send tweet text only (trim for Telegram message limit of 4096 chars)
-          const tweetText = trimTextForCaption(result.tweetText || 'No text available', 4000);
-          const tweetMessage = `🐦 *Twitter/X Post (Text Only)*\n\n${tweetText}\n\n_No media found in this tweet_`;
-          await bot.sendMessage(chatId, tweetMessage, {
-            parse_mode: 'Markdown',
-            reply_to_message_id: isGroupChat ? msg.message_id : undefined
-          });
+        // Handle text-only posts (Twitter/X, Threads, Reddit).
+        if (isRichSocial && !result.hasMedia) {
+          await bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+          await sendPostText();
+          await sendRedditMediaComments(chatId, result, replyOptions.reply_to_message_id);
 
           downloadSuccess = true;
-          console.log(`✅ Sent Twitter text to ${chatId} (${msg.chat.type})`);
+          console.log(`✅ Sent ${platformName} text post to ${chatId} (${msg.chat.type})`);
           continue;
         }
 
-        // Handle Twitter images
-        if (platform === 'twitter' && result.mediaType === 'image') {
-          // Update status
-          await bot.editMessageText(
+        // Handle image / gallery posts (Instagram photos, Twitter/X, Threads, Reddit)
+        if ((isRichSocial || platform === 'instagram') && result.mediaType === 'image') {
+          bot.editMessageText(
             `✅ Download complete! Sending ${result.paths.length > 1 ? 'images' : 'image'}...\n${url}`,
             {
               chat_id: chatId,
               message_id: statusMsg.message_id
             }
-          );
+          ).catch(() => {});
 
-          // Trim tweet text for caption (1024 char limit)
-          const trimmedText = result.tweetText ? trimTextForCaption(result.tweetText, 1000) : '';
-          const tweetCaption = trimmedText ? `🐦 *Twitter/X Post*\n\n${trimmedText}` : '🐦 *Twitter/X Post*';
-
-          // Send single image or media group
           if (result.paths.length === 1) {
-            await bot.sendPhoto(chatId, result.paths[0], {
-              caption: tweetCaption,
-              parse_mode: 'Markdown',
-              reply_to_message_id: isGroupChat ? msg.message_id : undefined
-            });
+            await sendWithHtmlFallback((caption, parse_mode) => bot.sendPhoto(chatId, result.paths[0], {
+              ...replyOptions, caption, parse_mode
+            }), captionPost, 1024);
           } else {
-            // Send as media group for multiple images
-            const mediaGroup = result.paths.map((imagePath, index) => ({
-              type: 'photo',
-              media: fs.createReadStream(imagePath),
-              caption: index === 0 ? tweetCaption : undefined,
-              parse_mode: index === 0 ? 'Markdown' : undefined
-            }));
-
-            await bot.sendMediaGroup(chatId, mediaGroup, {
-              reply_to_message_id: isGroupChat ? msg.message_id : undefined
-            });
+            await sendWithHtmlFallback((caption, parse_mode) => {
+              const media = result.paths.slice(0, 10).map((imagePath, index) => ({
+                type: 'photo',
+                media: imagePath,
+                ...(index === 0 ? { caption, parse_mode } : {})
+              }));
+              return bot.sendMediaGroup(chatId, media, { ...replyOptions });
+            }, captionPost, 1024);
           }
 
-          // Delete status message
-          await bot.deleteMessage(chatId, statusMsg.message_id);
-
-          // Clean up image files and calculate total size
-          for (const imagePath of result.paths) {
-            fileSizeBytes += fs.statSync(imagePath).size;
-            fs.unlinkSync(imagePath);
-          }
+          if (post && !captionPost) await sendPostText();
+          await sendRedditMediaComments(chatId, result, replyOptions.reply_to_message_id);
+          await bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+          fileSizeBytes = result.paths.reduce((bytes, imagePath) => bytes + fs.statSync(imagePath).size, 0);
 
           downloadSuccess = true;
-          console.log(`✅ Sent ${result.paths.length} Twitter image(s) to ${chatId} (${msg.chat.type})`);
+          console.log(`✅ Sent ${result.paths.length} ${platformName} image(s) to ${chatId} (${msg.chat.type})`);
           continue;
         }
 
-        // Update status for video
-        await bot.editMessageText(
+        // Update status for video (fire-and-forget to avoid blocking sendVideo)
+        bot.editMessageText(
           `✅ Download complete! Sending video...\n${url}`,
           {
             chat_id: chatId,
             message_id: statusMsg.message_id
           }
-        );
+        ).catch(() => {});
 
         // Check file size (Telegram limit is 50MB)
         const stats = fs.statSync(result.path);
@@ -755,29 +747,14 @@ bot.on('message', async (msg) => {
           throw new Error(`File too large (${fileSizeMB.toFixed(1)}MB). Telegram limit is 50MB.`);
         }
 
-        // Send the video with tweet text for Twitter
-        if (platform === 'twitter' && result.tweetText) {
-          // Trim tweet text for caption (1024 char limit)
-          const trimmedText = trimTextForCaption(result.tweetText, 1000);
-          await bot.sendVideo(chatId, result.path, {
-            supports_streaming: true,
-            caption: `🐦 *Twitter/X Post*\n\n${trimmedText}`,
-            parse_mode: 'Markdown',
-            reply_to_message_id: isGroupChat ? msg.message_id : undefined
-          });
-        } else {
-          await bot.sendVideo(chatId, result.path, {
-            supports_streaming: true,
-            reply_to_message_id: isGroupChat ? msg.message_id : undefined
-          });
-        }
+        await sendWithHtmlFallback((caption, parse_mode) => bot.sendVideo(chatId, result.path, {
+          ...replyOptions, supports_streaming: true, caption, parse_mode
+        }), captionPost, 1024);
+        if (post && !captionPost) await sendPostText();
+        await sendRedditMediaComments(chatId, result, replyOptions.reply_to_message_id);
 
-        // Delete status message
-        await bot.deleteMessage(chatId, statusMsg.message_id);
-
-        // Clean up the file
-        fileSizeBytes = fs.statSync(result.path).size;
-        fs.unlinkSync(result.path);
+        await bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+        fileSizeBytes = stats.size;
         downloadSuccess = true;
         console.log(`✅ Sent video to ${chatId} (${msg.chat.type}): ${result.filename}`);
         
@@ -786,12 +763,12 @@ bot.on('message', async (msg) => {
 
         // Update status with error
         await bot.editMessageText(
-          `❌ Failed to download:\n${url}\n\nError: ${error.message}`,
+          truncateGraphemeSafe(`❌ Failed to download:\n${url}\n\nError: ${error.message}`, 4096),
           {
             chat_id: chatId,
             message_id: statusMsg.message_id
           }
-        );
+        ).catch(() => {});
 
         // Auto-delete error message in group chats after 5 seconds
         if (isGroupChat) {
@@ -800,6 +777,13 @@ bot.on('message', async (msg) => {
           }, 5000);
         }
       } finally {
+        for (const filePath of downloadedPaths) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch (error) {
+            if (error.code !== 'ENOENT') console.warn('Failed to remove a downloaded file.');
+          }
+        }
         // Remove from active downloads
         activeDownloads.delete(`${chatId}-${url}`);
         
